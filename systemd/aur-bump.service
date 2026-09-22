@@ -1,0 +1,20 @@
+[Unit]
+Description=Check maintained AUR packages for upstream releases and publish bumps
+Documentation=https://wiki.archlinux.org/title/AUR_submission_guidelines
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=%h/src/aur/aur-bump/aur-bump
+Environment=AUR_ROOT=%h/src/aur
+WorkingDirectory=%h/src/aur
+
+# Bumping downloads and re-hashes upstream sources; keep it out of the way of
+# anything interactive and don't let a stuck download wedge the timer.
+Nice=10
+IOSchedulingClass=idle
+TimeoutStartSec=30min
+
+[Install]
+WantedBy=default.target

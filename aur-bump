@@ -1,0 +1,267 @@
+#!/bin/bash
+#
+# aur-bump -- check maintained AUR packages for upstream releases, bump the
+# PKGBUILD, commit with the upstream changelog, and push to the AUR.
+#
+# Driven by each package's .nvchecker.toml. Intended to run unattended from
+# aur-bump.timer every 20 minutes, but safe to run by hand.
+
+set -euo pipefail
+
+# Packages to track. Each must be a directory under $AUR_ROOT containing a
+# PKGBUILD and a .nvchecker.toml.
+REPOS=(
+  usql
+  usql-bin
+  omnictl-bin
+  pam-ssh-agent
+  iv-cli
+  iv-cli-bin
+  wofimoji
+)
+
+AUR_ROOT="${AUR_ROOT:-$HOME/src/aur}"
+BRANCH="${AUR_BUMP_BRANCH:-master}"
+LOCKFILE="${XDG_RUNTIME_DIR:-/tmp}/aur-bump.lock"
+DRY_RUN=0
+NO_PUSH=0
+
+readonly PROG=${0##*/}
+
+usage() {
+  cat <<EOF
+Usage: $PROG [OPTIONS] [PKGBASE...]
+
+Check each tracked package against upstream via nvchecker. For any package
+behind upstream, bump the PKGBUILD, regenerate checksums and .SRCINFO, commit
+with the upstream changes, and push $BRANCH to the AUR.
+
+With no PKGBASE arguments, every package in the built-in list is checked.
+
+OPTIONS
+    -n, --dry-run    Check and report only; make no changes
+        --no-push    Bump and commit locally, but do not push
+    -r, --root DIR   Directory holding the package repos (default: \$HOME/src/aur)
+    -l, --list       List tracked packages and exit
+    -h, --help       Show this help text
+
+ENVIRONMENT
+    AUR_ROOT         Same as --root
+    GITHUB_TOKEN     Optional; raises the GitHub API rate limit for changelogs
+EOF
+}
+
+log()  { printf '%s\n' "$*"; }
+warn() { printf '%s\n' "$*" >&2; }
+
+# ---------------------------------------------------------------------------
+
+# pkgver_of DIR -- current pkgver from the PKGBUILD.
+pkgver_of() {
+  ( set +u; cd "$1" && . ./PKGBUILD >/dev/null 2>&1; printf '%s' "${pkgver:-}" )
+}
+
+# toml_str FILE KEY -- first double-quoted value assigned to KEY.
+toml_str() {
+  awk -F'"' -v k="$2" '$0 ~ "^[[:space:]]*"k"[[:space:]]*=" { print $2; exit }' "$1"
+}
+
+# upstream_version DIR PKGBASE -- latest version according to nvchecker.
+upstream_version() {
+  local dir=$1 pkg=$2 out
+  out=$(cd "$dir" && timeout 120 nvchecker -c .nvchecker.toml --logger json 2>/dev/null) || return 1
+  jq -r --arg n "$pkg" 'select(.version != null) | select(.name == $n) | .version' <<<"$out" \
+    | head -1 | grep . || \
+  jq -r 'select(.version != null) | .version' <<<"$out" | head -1 | grep .
+}
+
+# changelog DIR OLD NEW -- upstream commit subjects between two release tags.
+# Only GitHub-sourced packages can produce one; everything else prints nothing.
+changelog() {
+  local dir=$1 old=$2 new=$3 repo prefix auth=()
+  repo=$(toml_str "$dir/.nvchecker.toml" github) || return 0
+  [[ -n $repo ]] || return 0
+  prefix=$(toml_str "$dir/.nvchecker.toml" prefix) || true
+
+  [[ -n ${GITHUB_TOKEN:-} ]] && auth=(-H "Authorization: Bearer $GITHUB_TOKEN")
+
+  timeout 60 curl -sS --fail "${auth[@]}" \
+    "https://api.github.com/repos/$repo/compare/${prefix}${old}...${prefix}${new}" 2>/dev/null \
+    | jq -r '.commits[]? | "* \(.commit.message | split("\n")[0])"' 2>/dev/null \
+    | head -25 || true
+}
+
+# display_name DIR PKGBASE -- upstream project name, for the commit subject.
+display_name() {
+  local repo
+  repo=$(toml_str "$1/.nvchecker.toml" github) || true
+  [[ -n $repo ]] && printf '%s' "${repo##*/}" || printf '%s' "$2"
+}
+
+# ---------------------------------------------------------------------------
+
+# bump PKGBASE -- 0 published, 1 failed, 2 no-op, 3 skipped.
+bump() {
+  local pkg=$1 dir="$AUR_ROOT/$pkg" local_ver new_ver name subject body
+
+  [[ -d $dir ]]                 || { warn "$pkg: no such directory: $dir"; return 3; }
+  [[ -f $dir/PKGBUILD ]]        || { warn "$pkg: no PKGBUILD, skipping"; return 3; }
+  [[ -f $dir/.nvchecker.toml ]] || { warn "$pkg: no .nvchecker.toml, skipping"; return 3; }
+
+  # Never touch a repo with work in it; the bump rewrites tracked files and the
+  # commit would sweep up whatever else is there.
+  if [[ -n $(git -C "$dir" status --porcelain) ]]; then
+    warn "$pkg: working tree is dirty, skipping"
+    return 3
+  fi
+
+  # git -C resolves local -> global -> system for that repo; without an identity
+  # the commit dies after the download, so bail out before doing the work.
+  if ! (( DRY_RUN )) && [[ -z $(git -C "$dir" config --get user.email) ]]; then
+    warn "$pkg: no git user.email configured for this repo, skipping"
+    return 1
+  fi
+
+  # Fast-forward before reading anything: a bump published from elsewhere would
+  # otherwise look like an available update and then fail the sanity check below.
+  if ! git -C "$dir" pull --ff-only --quiet origin "$BRANCH" 2>/dev/null; then
+    warn "$pkg: could not fast-forward $BRANCH, skipping"
+    return 3
+  fi
+
+  local_ver=$(pkgver_of "$dir")
+  [[ -n $local_ver ]] || { warn "$pkg: could not read pkgver"; return 1; }
+
+  if ! new_ver=$(upstream_version "$dir" "$pkg"); then
+    warn "$pkg: nvchecker failed"
+    return 1
+  fi
+
+  if [[ $(vercmp "$local_ver" "$new_ver") -ge 0 ]]; then
+    log "$pkg: up to date ($local_ver)"
+    return 2
+  fi
+
+  log "$pkg: $local_ver -> $new_ver"
+  (( DRY_RUN )) && return 2
+
+  # Collect the changelog while the old version is still the one in the tree.
+  body=$(changelog "$dir" "$local_ver" "$new_ver")
+
+  # pkgctl version upgrade exits 1 whether or not it changed anything and
+  # prints nothing, so its status tells us nothing -- check the result instead.
+  ( cd "$dir" && pkgctl version upgrade ) || true
+
+  if [[ $(pkgver_of "$dir") != "$new_ver" ]]; then
+    warn "$pkg: pkgver is $(pkgver_of "$dir") after upgrade, expected $new_ver, reverting"
+    git -C "$dir" checkout --quiet -- .
+    return 1
+  fi
+
+  # These two do report failure honestly.
+  if ! ( cd "$dir" && updpkgsums && makepkg --printsrcinfo > .SRCINFO ); then
+    warn "$pkg: updpkgsums/.SRCINFO failed, reverting"
+    git -C "$dir" checkout --quiet -- . || true
+    return 1
+  fi
+
+  if [[ -z $(git -C "$dir" status --porcelain -- PKGBUILD .SRCINFO) ]]; then
+    warn "$pkg: neither PKGBUILD nor .SRCINFO changed, skipping"
+    git -C "$dir" checkout --quiet -- .
+    return 1
+  fi
+
+  name=$(display_name "$dir" "$pkg")
+  subject="Update $name version to v$new_ver"
+  [[ -n $body ]] && body=$(printf 'Changes since v%s:\n\n%s' "$local_ver" "$body")
+
+  # NOTE: bump() runs with errexit suppressed (it is called as `bump ... || rc=$?`),
+  # so every command that changes state has to be checked by hand.
+  local head_before
+  head_before=$(git -C "$dir" rev-parse HEAD)
+
+  if ! git -C "$dir" add -- PKGBUILD .SRCINFO; then
+    warn "$pkg: git add failed, reverting"
+    git -C "$dir" checkout --quiet -- . || true
+    return 1
+  fi
+
+  local -a msg=(-m "$subject")
+  [[ -n $body ]] && msg+=(-m "$body")
+
+  if ! git -C "$dir" commit --quiet "${msg[@]}" \
+     || [[ $(git -C "$dir" rev-parse HEAD) == "$head_before" ]]; then
+    warn "$pkg: commit failed, reverting"
+    git -C "$dir" reset --quiet HEAD -- PKGBUILD .SRCINFO || true
+    git -C "$dir" checkout --quiet -- . || true
+    return 1
+  fi
+  log "$pkg: committed $(git -C "$dir" rev-parse --short HEAD) $subject"
+
+  if (( NO_PUSH )); then
+    log "$pkg: --no-push, leaving commit unpushed"
+    return 0
+  fi
+
+  if ! git -C "$dir" push --quiet origin "$BRANCH"; then
+    warn "$pkg: push failed; commit left in place for manual retry"
+    return 1
+  fi
+  log "$pkg: pushed $BRANCH to $(git -C "$dir" remote get-url origin)"
+
+  return 0
+}
+
+# ---------------------------------------------------------------------------
+
+main() {
+  local -a want=()
+
+  while (( $# )); do
+    case $1 in
+      -n|--dry-run) DRY_RUN=1 ;;
+      --no-push)    NO_PUSH=1 ;;
+      -r|--root)    AUR_ROOT=$2; shift ;;
+      -l|--list)    printf '%s\n' "${REPOS[@]}"; return 0 ;;
+      -h|--help)    usage; return 0 ;;
+      -*)           warn "$PROG: unknown option: $1"; usage >&2; return 2 ;;
+      *)            want+=("$1") ;;
+    esac
+    shift
+  done
+
+  (( ${#want[@]} )) || want=("${REPOS[@]}")
+
+  local pkg rc
+  local -a bumped=() failed=() skipped=()
+
+  for pkg in "${want[@]}"; do
+    rc=0; bump "$pkg" || rc=$?
+    case $rc in
+      0) bumped+=("$pkg") ;;
+      1) failed+=("$pkg") ;;
+      3) skipped+=("$pkg") ;;
+    esac
+  done
+
+  (( ${#bumped[@]} ))  && log  "bumped ${#bumped[@]}: ${bumped[*]}"
+  (( ${#skipped[@]} )) && warn "skipped ${#skipped[@]}: ${skipped[*]}"
+
+  # Skips are expected (a repo mid-edit, a package not yet set up for
+  # nvchecker); only real failures should mark the run bad.
+  if (( ${#failed[@]} )); then
+    warn "failed ${#failed[@]}: ${failed[*]}"
+    return 1
+  fi
+  (( ${#bumped[@]} )) || log "nothing to publish"
+  return 0
+}
+
+# Serialize runs so a slow build can't overlap the next timer tick.
+exec 9>"$LOCKFILE"
+if ! flock -n 9; then
+  warn "$PROG: another run is in progress"
+  exit 0
+fi
+
+main "$@"
