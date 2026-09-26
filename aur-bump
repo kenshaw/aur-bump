@@ -13,6 +13,7 @@ set -euo pipefail
 REPOS=(
   usql
   usql-bin
+  talosctl-bin
   omnictl-bin
   pam-ssh-agent
   iv-cli

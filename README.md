@@ -81,7 +81,7 @@ leave the unit stuck in a failed state.
 A package **fails** the run when nvchecker errors, when the bump does not land
 on the version nvchecker reported, or when the commit or push fails. Any failed
 bump is reverted with `git checkout` so the next run starts clean; a failed
-*push* keeps the commit in place so it can be retried.
+_push_ keeps the commit in place so it can be retried.
 
 `pkgctl version upgrade` exits 1 whether or not it changed anything, so its
 status is ignored and the resulting `pkgver` is checked instead.
