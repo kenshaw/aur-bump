@@ -76,20 +76,56 @@ upstream_version() {
   jq -r 'select(.version != null) | .version' <<<"$out" | head -1 | grep .
 }
 
-# changelog DIR OLD NEW -- upstream commit subjects between two release tags.
-# Only GitHub-sourced packages can produce one; everything else prints nothing.
-changelog() {
-  local dir=$1 old=$2 new=$3 repo prefix auth=()
-  repo=$(toml_str "$dir/.nvchecker.toml" github) || return 0
-  [[ -n $repo ]] || return 0
+# github_token -- $GITHUB_TOKEN, else the token gh is logged in with, else
+# nothing. Unauthenticated API calls share a 60/hour limit per IP. The user
+# unit's PATH is just /usr/local/bin:/usr/bin, so also look where `go install`
+# puts gh.
+github_token() {
+  local gh
+  if [[ -n ${GITHUB_TOKEN:-} ]]; then
+    printf '%s' "$GITHUB_TOKEN"
+  elif gh=$(PATH=$PATH:$HOME/src/go/bin:$HOME/go/bin command -v gh); then
+    "$gh" auth token 2>/dev/null || true
+  fi
+}
+
+# github_auth -- curl arguments for the GitHub API, one per line.
+github_auth() {
+  local token
+  token=$(github_token)
+  [[ -n $token ]] && printf '%s\n' -H "Authorization: Bearer $token"
+  return 0
+}
+
+# release_notes DIR NEW -- body of the upstream GitHub release for NEW. This is
+# what the upstream repos' own AUR workflows (e.g. kenshaw/iv aur.yml) put in
+# the commit body, so whichever of the two publishes first, the AUR history
+# reads the same.
+#
+# Exits 1 if the fetch fails or the release has no notes. Like the workflows,
+# the caller must then publish nothing: a bump pushed without its notes can't
+# be fixed on the AUR short of a force-push. Only call this for GitHub-sourced
+# packages (see github_repo).
+release_notes() {
+  local dir=$1 new=$2 repo prefix notes auth=()
+  repo=$(github_repo "$dir")
   prefix=$(toml_str "$dir/.nvchecker.toml" prefix) || true
+  mapfile -t auth < <(github_auth)
 
-  [[ -n ${GITHUB_TOKEN:-} ]] && auth=(-H "Authorization: Bearer $GITHUB_TOKEN")
+  notes=$(set -o pipefail
+    timeout 60 curl -sS --fail "${auth[@]}" \
+      -H 'Accept: application/vnd.github+json' \
+      "https://api.github.com/repos/$repo/releases/tags/${prefix}${new}" \
+      | jq -r '.body // empty' \
+      | sed -e 's/\r//g') || return 1
+  [[ -n $notes ]] || return 1
+  printf '%s\n' "$notes"
+}
 
-  timeout 60 curl -sS --fail "${auth[@]}" \
-    "https://api.github.com/repos/$repo/compare/${prefix}${old}...${prefix}${new}" 2>/dev/null \
-    | jq -r '.commits[]? | "* \(.commit.message | split("\n")[0])"' 2>/dev/null \
-    | head -25 || true
+# github_repo DIR -- owner/name of the upstream GitHub repo, or nothing for a
+# package whose nvchecker source is not GitHub.
+github_repo() {
+  toml_str "$1/.nvchecker.toml" github || true
 }
 
 # display_name DIR PKGBASE -- upstream project name, for the commit subject.
@@ -103,7 +139,10 @@ display_name() {
 
 # bump PKGBASE -- 0 published, 1 failed, 2 no-op, 3 skipped.
 bump() {
-  local pkg=$1 dir="$AUR_ROOT/$pkg" local_ver new_ver name subject body
+  # Two statements: `local` expands every word before assigning any, so
+  # "$pkg" in the same statement would be the caller's.
+  local pkg=$1 local_ver new_ver name subject body
+  local dir="$AUR_ROOT/$pkg"
 
   [[ -d $dir ]]                 || { warn "$pkg: no such directory: $dir"; return 3; }
   [[ -f $dir/PKGBUILD ]]        || { warn "$pkg: no PKGBUILD, skipping"; return 3; }
@@ -146,8 +185,14 @@ bump() {
   log "$pkg: $local_ver -> $new_ver"
   (( DRY_RUN )) && return 2
 
-  # Collect the changelog while the old version is still the one in the tree.
-  body=$(changelog "$dir" "$local_ver" "$new_ver")
+  # Fetch the release notes before touching the tree: without them there is
+  # nothing to publish, and nothing to revert. A package that does not come
+  # from GitHub has no notes to fetch, and gets a subject-only commit.
+  body=
+  if [[ -n $(github_repo "$dir") ]] && ! body=$(release_notes "$dir" "$new_ver"); then
+    warn "$pkg: could not fetch release notes for $new_ver, not publishing"
+    return 1
+  fi
 
   # pkgctl version upgrade exits 1 whether or not it changed anything and
   # prints nothing, so its status tells us nothing -- check the result instead.
@@ -174,7 +219,6 @@ bump() {
 
   name=$(display_name "$dir" "$pkg")
   subject="Update $name version to v$new_ver"
-  [[ -n $body ]] && body=$(printf 'Changes since v%s:\n\n%s' "$local_ver" "$body")
 
   # NOTE: bump() runs with errexit suppressed (it is called as `bump ... || rc=$?`),
   # so every command that changes state has to be checked by hand.

@@ -10,8 +10,8 @@ version is, and if the local `pkgver` is behind:
 1. `pkgctl version upgrade` -- rewrite `pkgver`, reset `pkgrel` to 1
 2. `updpkgsums` -- re-download sources and refresh the checksums
 3. `makepkg --printsrcinfo > .SRCINFO`
-4. commit `PKGBUILD` and `.SRCINFO`, with the upstream commit subjects between
-   the two release tags in the body
+4. commit `PKGBUILD` and `.SRCINFO`, with the upstream release notes as the
+   body
 5. push `master` to the AUR
 
 ## Requirements
@@ -39,9 +39,20 @@ so it only applies to repos under `~/src` -- none of the package repos set
 fails with "Author identity unknown". The run checks for this per repo and
 skips before downloading anything.
 
-Changelogs come from the GitHub compare API. Set `GITHUB_TOKEN` to raise the
-rate limit; at seven packages every 20 minutes the unauthenticated limit is not
-a problem.
+The commit body is the GitHub release notes for the new tag, verbatim. That is
+what the upstream repos' own scheduled AUR workflows (e.g. `kenshaw/iv`'s
+`aur.yml`) commit, so the AUR history reads the same whichever side publishes
+first. The notes are fetched before anything in the repo changes. If the fetch
+fails, or the release has no notes, the package fails the run and nothing is
+committed or pushed; the next run tries again. A pushed bump with the wrong
+body can only be fixed on the AUR with a force-push, so a late bump is the
+better failure. A package whose nvchecker source is not GitHub (e.g.
+`pam-ssh-agent`) has no notes to fetch, and gets a subject-only commit.
+
+API calls use `GITHUB_TOKEN` if set, otherwise `gh auth token` (looked up on
+`PATH`, then in `~/src/go/bin` and `~/go/bin`, since the user unit's `PATH` is
+only `/usr/local/bin:/usr/bin`). Unauthenticated calls still work, but share a
+60/hour limit per IP.
 
 ## Usage
 
@@ -78,7 +89,8 @@ not fast-forward. This is deliberate: a repo you are mid-edit on should never
 be swept into an automated commit, and a permanently dirty repo should not
 leave the unit stuck in a failed state.
 
-A package **fails** the run when nvchecker errors, when the bump does not land
+A package **fails** the run when nvchecker errors, when the release notes
+cannot be fetched, when the bump does not land
 on the version nvchecker reported, or when the commit or push fails. Any failed
 bump is reverted with `git checkout` so the next run starts clean; a failed
 _push_ keeps the commit in place so it can be retried.
