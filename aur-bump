@@ -98,7 +98,7 @@ github_auth() {
 }
 
 # release_notes DIR NEW -- body of the upstream GitHub release for NEW. This is
-# what the upstream repos' own AUR workflows (e.g. kenshaw/iv aur.yml) put in
+# what the upstream repos' own AUR workflows (e.g. xo/iv aur.yml) put in
 # the commit body, so whichever of the two publishes first, the AUR history
 # reads the same.
 #

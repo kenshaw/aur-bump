@@ -40,7 +40,7 @@ fails with "Author identity unknown". The run checks for this per repo and
 skips before downloading anything.
 
 The commit body is the GitHub release notes for the new tag, verbatim. That is
-what the upstream repos' own scheduled AUR workflows (e.g. `kenshaw/iv`'s
+what the upstream repos' own scheduled AUR workflows (e.g. `xo/iv`'s
 `aur.yml`) commit, so the AUR history reads the same whichever side publishes
 first. The notes are fetched before anything in the repo changes. If the fetch
 fails, or the release has no notes, the package fails the run and nothing is
